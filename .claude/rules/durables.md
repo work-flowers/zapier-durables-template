@@ -51,7 +51,7 @@ Editing it republishes on merge. The trigger is the one piece of metadata *not* 
 - **An unrecognized NON-empty payload must never be silently dropped — this is the invariant, and it is not negotiable.** A payload carrying content you cannot extract a usable id from is a *real event whose shape we failed to understand*: in practice a vendor schema change or a bug. It must surface through a channel someone actually reads, within a day. **Throwing is the default mechanism**, and the right one unless a repo has a specific reason otherwise. A repo may substitute an explicit alert — an errors Table, a Slack post — **only** if its `CLAUDE.md` states the substitution and names the channel, so the choice is reviewable rather than assumed. What is never acceptable is a bare skip: that is how one Zap's predecessor sat dead for three months with no error and no alert, looking healthy the entire time. A silent skip makes an unrecognized event indistinguishable from no event at all.
 - **Test more shapes than `{}`.** A naive `if (!body)` check passes an empty object and still breaks on the realistic variants. Cover at least these. They skip: `{}`, `null`, `""`, `{"querystring":{}}`, `{"name":"","querystring":{}}` (the 2026-12-08 probe, as an object and as a JSON string), `{"data":{}}` and `{"data":{"id":""}}`. They are content and must reach id extraction: an unrelated object such as `{"foo":"bar"}`, `{"querystring":{"a":"1"}}`, `{"flag":false}`, and `{"data":{"id":"","x":[1]}}`, an empty id beside a real value, which must throw.
 - **A guard that only catches a PARSE failure misses the worse case: a payload that parses fine and means something.** The rule above is usually read as "don't drop junk", but the dangerous shape is an input schema where every field is nullable *and* all-null is itself a valid instruction — then "no payload" and "do the default thing" are the same request, and there is nothing for a `try`/`catch` to catch. An empty ping resolves to the default mode and reaches the write path, so a stray hit on the public catch URL performs a real write. **Test: can you name a payload that means "do nothing"?** If not, require an explicit instruction (a `fetch: true` flag, or a mandatory field) rather than defaulting — and never let a default mode be the one an empty POST selects.
-- **A skip is a billed run** (see "Task cost" below). That doesn't change the rule: still skip, never throw. It does make it worth stopping pings at the source where you can, for example by giving a Notion automation conditions so it fires only on events the Zap acts on.
+- **A skip still costs whatever it called before deciding to skip** (see "Task cost" below). A guard that returns on the payload alone is free, but it is still a run in the history. That doesn't change the rule: still skip, never throw. It does make it worth stopping pings at the source where you can, for example by giving a Notion automation conditions so it fires only on events the Zap acts on.
 - "Skip" means *don't raise*, not *don't log* — log a line so the run history still shows the ping was seen. `CLAUDE.md` names this repo's reference implementation of `isEmptyPing`.
 
 ## Skills
@@ -87,19 +87,23 @@ A Zap with an AI step stores its prompt in `<name>-prompt.md` in the Zap's direc
 
 ## Task cost
 
-**From 2026-12-01 17:00 UTC, durables (Next Gen Zaps) are billed in tasks.** These are the rates from Zapier's help article *How Next Gen Zaps and the Zapier SDK are billed*:
+**From 2026-12-01 17:00 UTC, durables (Next Gen Zaps) are billed in tasks.** These are the rates from Zapier's help article *How Zaps and the Zapier SDK are billed* (docs.zapier.com, as of 2026-12-10):
 
-- **Each app action (`runAction`) and each successful `sdk.fetch` call costs 1 task.** A batch or bulk call is billed per item. AI by Zapier and other specialised actions have their own rates (see "AI steps").
-- **There is no per-run minimum.** A run that fires, filters and exits without running an app action is not charged, so a skip that returns before any `runAction`/`sdk.fetch` is free. The help article originally said every successful run cost at least 1 task; Zapier dropped that floor on 2026-11-12 (announced by a Zapier PM in the NoCodeOps Discord). Until the help article and a real invoice confirm it, check a few skipped runs on the first December bill.
+- **Each app action (`runAction`) and each successful `sdk.fetch` call costs 1 task**, whether or not the fetch uses a connection. AI by Zapier and other specialised actions have their own rates (see "AI steps").
+- **Zapier counts calls, not items.** A bulk or batch call costs 1 task however many items it carries: one call adding 100 rows is 1 task, 100 single-row calls are 100. Prefer a bulk action wherever the app offers one.
+- **An inbox-lease trigger in a Zap's code costs 1 task.** Checking the inbox for new events is free; leasing an event to act on it is the paid part. This is separate from the trigger that starts the Zap, which stays free.
+- **There is no per-run minimum.** A run that stops before any app action or `sdk.fetch` uses no tasks, so a skip that returns before the first paid call is free. Zapier dropped the earlier 1-task floor on 2026-11-12, and the help article now says so.
 - **Free:**
   - the trigger that starts the run
-  - `ctx.step` and `ctx.wait` themselves, and any code that doesn't contact an app
-  - Zapier Tables and Zapier Forms
+  - `ctx.step` and `ctx.wait` themselves, and any code that doesn't contact an app (filters, formatting, loops, branching)
+  - Free By Zapier apps (Zapier Tables, Zapier Forms, Storage by Zapier), whether run as an action or reached through `sdk.fetch`
+  - **anything that fails:** a failed app action, `sdk.fetch` or inbox lease uses no task
   - setup and lookup calls, such as listing connections or table fields
   - code that calls a service directly rather than through Zapier
-  - composing, testing and publishing
-- **Failed runs** are billed for every successful call made before the failure.
-- **Development work is not free.** An action run through Zapier MCP costs 2 tasks, and `run-action` through the SDK CLI costs 1. That includes the offline harnesses the AI rules ask for.
+  - a held run, while it is held. Steps that finished before the hold are billed once and not again on release; the steps it runs after release are billed as normal.
+  - composing, editing, testing and publishing
+- **Failed runs** are billed for every successful call made before the failure, and the failed call itself is free. A retried `ctx.step` pays again for each call that succeeded on an earlier attempt, so a step that makes a paid call and then fails costs that call once per attempt.
+- **Development work is not free.** An action run through Zapier MCP is billed at the Zapier MCP rate (2 tasks), and `run-action` through the SDK CLI costs 1, as does any SDK call made outside a Zap. That includes the offline harnesses the AI rules ask for.
 
 Check each of these before shipping a Zap:
 
@@ -108,7 +112,7 @@ Check each of these before shipping a Zap:
 - **Don't put a classic Zap in front just to filter.** It was the workaround for the per-run minimum. With no minimum, it saves nothing when the durable can skip free, and it adds a second Zap plus one task per POST.
 - **Splitting one trigger across several Zaps is a maintenance choice, not a cost one.** Each durable only pays for the app actions it runs, so a durable that skips most events costs little. Count any guard that needs an app read, though: each Zap pays for its own.
 - **A schedule costs whatever each fire reads.** A fire that only reads a Zapier Table and finds nothing is free; a fire that queries an app (a Xero or Notion read) costs that read, so hourly is at least 720 tasks a month. Make the "anything to do?" check a free Table read where you can, choose the slowest cadence the use case tolerates, and record the reasoning in the README.
-- **Count calls, not steps.** Every page of a paginated read, every re-read before a write, and every call inside a loop is a task. Cache lookups in a Zapier Table, which is free, rather than querying the app on every run.
+- **Count calls, not steps or items.** Every page of a paginated read, every re-read before a write, and every call inside a loop is a task, while one bulk call is one task however many records it carries. Cache lookups in a Zapier Table, which is free, rather than querying the app on every run.
 - **Calling a service directly is free, but only where the endpoint needs no credentials.** Never put a secret in source to save a task: keeping keys out of code is what `sdk.fetch` is for. Before relying on a direct call, confirm the durable sandbox's network allowlist reaches the host (it blocks `hooks.zapier.com`, for one).
 - **Every Zap README states its expected cost:** runs per month and where that figure comes from, and tasks per run on both the main path and the skip path.
 
